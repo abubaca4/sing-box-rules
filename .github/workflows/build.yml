@@ -40,10 +40,88 @@ jobs:
           cache: 'pip'
           cache-dependency-path: main/scripts/requirements.txt
 
-      - name: Install dependencies & sing-box
+      - name: Install Python dependencies
         run: |
-          pip install -r main/scripts/requirements.txt
-          bash <(curl -fsSL https://sing-box.app/deb-install.sh)
+          for attempt in 1 2 3; do
+            if python -m pip install -r main/scripts/requirements.txt; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "pip install failed after 3 attempts." >&2
+              exit 1
+            fi
+            echo "pip install failed (attempt $attempt), retrying in 15s..."
+            sleep 15
+          done
+
+      # Версию резолвим через api.github.com, но авторизованно: GITHUB_TOKEN —
+      # автоматический временный токен Actions (как в transmission-daemon-docker),
+      # лимит для него не шарится между всеми раннерами GitHub, в отличие от
+      # анонимных 60 зап/ч на IP. Личный PAT аккаунта для этого не нужен и не должен лежать в секретах.
+      - name: Resolve latest sing-box version
+        id: sing-box-version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3; do
+            if version=$(curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 5 \
+                --header "Accept: application/vnd.github+json" \
+                --header "Authorization: Bearer $GITHUB_TOKEN" \
+                --header "User-Agent: GitHub-Actions" \
+                https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+              | python -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].removeprefix("v"))') \
+              && [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              echo "Latest sing-box: $version"
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Failed to resolve latest sing-box version after 3 attempts." >&2
+              exit 1
+            fi
+            echo "sing-box version lookup failed (attempt $attempt), retrying in 15s..."
+            sleep 15
+          done
+
+      # Тарбол sing-box кешируем по разрешённой версии: большинство запусков не качают его заново
+      - name: Cache sing-box archive
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.cache/sing-box.tar.gz
+          key: sing-box-${{ steps.sing-box-version.outputs.version }}-linux-amd64
+
+      - name: Install sing-box
+        env:
+          SING_BOX_VERSION: ${{ steps.sing-box-version.outputs.version }}
+          SING_BOX_ARCHIVE: ${{ github.workspace }}/.cache/sing-box.tar.gz
+        run: |
+          SING_BOX_DIR="$RUNNER_TEMP/sing-box"
+          rm -rf "$SING_BOX_DIR"
+          mkdir -p "$SING_BOX_DIR" "$(dirname "$SING_BOX_ARCHIVE")"
+
+          if [ -s "$SING_BOX_ARCHIVE" ] && tar -tzf "$SING_BOX_ARCHIVE" >/dev/null 2>&1; then
+            echo "Using cached sing-box $SING_BOX_VERSION archive."
+          else
+            url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+            for attempt in 1 2 3; do
+              if curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 15 \
+                   --output "$RUNNER_TEMP/sing-box.tar.gz" "$url" \
+                 && tar -tzf "$RUNNER_TEMP/sing-box.tar.gz" >/dev/null 2>&1; then
+                cp "$RUNNER_TEMP/sing-box.tar.gz" "$SING_BOX_ARCHIVE"
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "Failed to download sing-box $SING_BOX_VERSION after 3 attempts." >&2
+                exit 1
+              fi
+              echo "sing-box download failed (attempt $attempt), retrying in 15s..."
+              sleep 15
+            done
+          fi
+
+          tar -xzf "$SING_BOX_ARCHIVE" -C "$SING_BOX_DIR" --strip-components=1
+          echo "$SING_BOX_DIR" >> "$GITHUB_PATH"
+          "$SING_BOX_DIR/sing-box" version
 
       - name: Run script
         run: |
